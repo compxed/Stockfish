@@ -520,6 +520,9 @@ bool Search::Worker::iterative_deepening() {
             {
                 lastBestMovePV    = rootMoves[0].pv;
                 lastBestMoveScore = rootMoves[0].score;
+
+                if (limits.use_time_management() && threads.size() > 1)
+                    iterationBestMove = rootMoves[0].pv[0];
             }
         }
 
@@ -580,13 +583,37 @@ bool Search::Worker::iterative_deepening() {
             double reduction =
               (1.468 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
 
+            struct VoteCount {
+                Move move;
+                int  count;
+            };
+            VoteCount counts[MAX_MOVES];
+            auto      end   = counts;
+            usize     votes = 0, pairs = 0, disagreements = 0;
+
             // Age out and update PV variability metric
             totBestMoveChanges /= 2;
             for (auto&& th : threads)
             {
                 totBestMoveChanges += th->worker->bestMoveChanges;
                 th->worker->bestMoveChanges = 0;
+
+                if (const Move move = th->worker->iterationBestMove)
+                {
+                    auto it =
+                      std::find_if(counts, end, [move](const auto& c) { return c.move == move; });
+                    if (it == end)
+                        *end++ = {move, 0};
+
+                    // Each new vote forms a pair with every previous vote.
+                    pairs += votes;
+                    disagreements += votes - it->count;
+                    ++it->count;
+                    ++votes;
+                }
             }
+
+            double threadDisagreement = pairs ? 0.8 + 1.2 * disagreements / pairs : 1.0;
 
             double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
 
@@ -594,7 +621,7 @@ bool Search::Worker::iterative_deepening() {
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
 
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
-                             * bestMoveInstability * highBestMoveEffort;
+                             * bestMoveInstability * highBestMoveEffort * threadDisagreement;
 
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
